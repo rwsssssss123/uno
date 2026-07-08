@@ -148,3 +148,537 @@ export function getBestBotPlay(bot: Player, topDiscard: Card, chosenColor: CardC
 
   return { card: cardToPlay };
 }
+
+export function checkDeckRefill(state: GameState): GameState {
+  if (state.deck.length <= 4) {
+    const topCard = state.discardPile[state.discardPile.length - 1];
+    const remainingDiscard = state.discardPile.slice(0, state.discardPile.length - 1);
+    const shuffledDiscard = shuffle(remainingDiscard);
+    return {
+      ...state,
+      deck: [...shuffledDiscard, ...state.deck],
+      discardPile: [topCard],
+    };
+  }
+  return state;
+}
+
+export function joinRoom(state: GameState, playerId: string, name: string, avatar: string): GameState {
+  const playerExists = state.players.some((p) => p.id === playerId);
+  if (playerExists) return state;
+
+  // If game is active, try to replace a bot
+  if (state.status === 'playing') {
+    const firstBotIndex = state.players.findIndex((p) => p.isBot);
+    if (firstBotIndex !== -1) {
+      const updatedPlayers = [...state.players];
+      const oldBot = updatedPlayers[firstBotIndex];
+      updatedPlayers[firstBotIndex] = {
+        ...oldBot,
+        id: playerId,
+        name: name || `Player ${updatedPlayers.filter(p => !p.isBot).length + 1}`,
+        isBot: false,
+        avatar,
+      };
+      return {
+        ...state,
+        players: updatedPlayers,
+        lastAction: {
+          playerId,
+          text: `🎮 ${updatedPlayers[firstBotIndex].name} took over!`,
+          timestamp: Date.now(),
+        }
+      };
+    }
+    return state; // Full
+  }
+
+  if (state.players.length >= 5) return state; // Full
+
+  const freshName = name ? name.trim() : `Player ${state.players.length + 1}`;
+  const newPlayer: Player = {
+    id: playerId,
+    name: freshName,
+    isBot: false,
+    cards: [],
+    isReady: false,
+    avatar,
+  };
+
+  return {
+    ...state,
+    players: [...state.players, newPlayer],
+    lastAction: {
+      playerId,
+      text: `${freshName} joined the lobby!`,
+      timestamp: Date.now(),
+    }
+  };
+}
+
+export function readyPlayer(state: GameState, playerId: string): GameState {
+  if (state.status !== 'lobby') return state;
+  const updatedPlayers = state.players.map((p) => {
+    if (p.id === playerId) {
+      return { ...p, isReady: !p.isReady };
+    }
+    return p;
+  });
+  return {
+    ...state,
+    players: updatedPlayers,
+  };
+}
+
+export function startGame(state: GameState): GameState {
+  if (state.status !== 'lobby') return state;
+
+  const botsNeeded = 5 - state.players.length;
+  const botNames = ['Pixel Bot', 'Byte Bot', 'Turbo Bot', 'Zen Bot', 'Mega Bot', 'Chip Bot', 'Cosmo Bot'];
+  const updatedPlayers = [...state.players];
+
+  const AVATARS = [
+    '🦊', '🦁', '🐸', '🐨', '🐼', '🐵', '🐱', '🐶', '🐯', '🐰',
+    '🐧', '🐦', '🦉', '🦄', '🐝', '🐞', '🐙', '🦖', '🐬', '🐳'
+  ];
+
+  for (let i = 0; i < botsNeeded; i++) {
+    const usedAvatars = updatedPlayers.map((p) => p.avatar);
+    const availableAvatars = AVATARS.filter((a) => !usedAvatars.includes(a));
+    const avatar = availableAvatars[Math.floor(Math.random() * availableAvatars.length)] || AVATARS[0];
+
+    updatedPlayers.push({
+      id: `bot_${Math.random().toString(36).substr(2, 9)}`,
+      name: botNames[i % botNames.length],
+      isBot: true,
+      cards: [],
+      isReady: true,
+      avatar,
+    });
+  }
+
+  let fullDeck = createDeck();
+  fullDeck = shuffle(fullDeck);
+
+  const playersWithCards = updatedPlayers.map((player) => {
+    const cards: Card[] = [];
+    for (let i = 0; i < 7; i++) {
+      const card = fullDeck.pop();
+      if (card) cards.push(card);
+    }
+    return { ...player, cards };
+  });
+
+  let topCard: Card | undefined;
+  const tempDiscard: Card[] = [];
+  while (fullDeck.length > 0) {
+    const c = fullDeck.pop();
+    if (c) {
+      if (c.color !== 'wild' && !['skip', 'reverse', 'draw2'].includes(c.value)) {
+        topCard = c;
+        break;
+      } else {
+        tempDiscard.push(c);
+      }
+    }
+  }
+
+  fullDeck = [...tempDiscard, ...fullDeck];
+  fullDeck = shuffle(fullDeck);
+
+  if (!topCard) {
+    topCard = { id: 'fallback', color: 'red', value: '5' };
+  }
+
+  return {
+    ...state,
+    players: playersWithCards,
+    deck: fullDeck,
+    discardPile: [topCard],
+    currentTurn: 0,
+    direction: 'clockwise',
+    status: 'playing',
+    chosenColor: null,
+    hasDrawnThisTurn: false,
+    winnerId: null,
+    unoCalled: {},
+    unoPenaltyPending: null,
+    lastAction: {
+      playerId: 'system',
+      text: `🔥 The battle starts! Top card: ${topCard.color.toUpperCase()} ${topCard.value.toUpperCase()}`,
+      timestamp: Date.now(),
+    }
+  };
+}
+
+export function playCard(state: GameState, playerId: string, cardId: string, chosenColor?: CardColor): GameState {
+  if (state.status !== 'playing') return state;
+
+  const activePlayer = state.players[state.currentTurn];
+  if (activePlayer.id !== playerId) return state;
+
+  const cardIndex = activePlayer.cards.findIndex((c) => c.id === cardId);
+  if (cardIndex === -1) return state;
+
+  const card = activePlayer.cards[cardIndex];
+  const topDiscard = state.discardPile[state.discardPile.length - 1];
+
+  if (!isValidPlay(card, topDiscard, state.chosenColor)) return state;
+
+  const updatedPlayers = state.players.map((p, idx) => {
+    if (idx === state.currentTurn) {
+      const updatedCards = p.cards.filter((c) => c.id !== cardId);
+      return { ...p, cards: updatedCards };
+    }
+    return p;
+  });
+
+  const updatedPlayer = updatedPlayers[state.currentTurn];
+
+  let nextState = {
+    ...state,
+    players: updatedPlayers,
+    discardPile: [...state.discardPile, card],
+    chosenColor: chosenColor || null,
+    hasDrawnThisTurn: false,
+  };
+
+  let actionText = `played a ${card.color.toUpperCase()} ${card.value.toUpperCase()}`;
+  if (card.color === 'wild') {
+    actionText = `played WILD (chosen color: ${chosenColor?.toUpperCase()})`;
+  }
+
+  nextState.lastAction = {
+    playerId,
+    text: `${activePlayer.name} ${actionText}`,
+    timestamp: Date.now(),
+  };
+
+  if (updatedPlayer.cards.length === 1) {
+    if (!nextState.unoCalled[playerId]) {
+      nextState.unoPenaltyPending = playerId;
+    }
+  }
+
+  if (updatedPlayer.cards.length === 0) {
+    nextState.status = 'gameover';
+    nextState.winnerId = playerId;
+    nextState.lastAction = {
+      playerId,
+      text: `👑 ${activePlayer.name} WON the match!`,
+      timestamp: Date.now(),
+    };
+    return nextState;
+  }
+
+  if (card.value === 'skip') {
+    nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length, 2);
+    const skipped = nextState.players[getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length, -1)];
+    nextState.lastAction.text += ` skipping ${skipped.name}!`;
+  } else if (card.value === 'reverse') {
+    if (nextState.players.length === 2) {
+      nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length, 2);
+    } else {
+      nextState.direction = nextState.direction === 'clockwise' ? 'counter-clockwise' : 'clockwise';
+      nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+    }
+    nextState.lastAction.text += ` (direction reversed!)`;
+  } else if (card.value === 'draw2') {
+    const nextIdx = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+    const penaltyPlayer = nextState.players[nextIdx];
+
+    nextState = checkDeckRefill(nextState);
+    const updatedPenaltyCards = [...penaltyPlayer.cards];
+    for (let i = 0; i < 2; i++) {
+      const drawn = nextState.deck.pop();
+      if (drawn) updatedPenaltyCards.push(drawn);
+    }
+
+    nextState.players = nextState.players.map((p, idx) => {
+      if (idx === nextIdx) {
+        return { ...p, cards: updatedPenaltyCards };
+      }
+      return p;
+    });
+
+    nextState.unoCalled[penaltyPlayer.id] = false;
+    nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length, 2);
+    nextState.lastAction.text += ` forcing ${penaltyPlayer.name} to draw 2 and skip!`;
+  } else if (card.value === 'draw4') {
+    const nextIdx = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+    const penaltyPlayer = nextState.players[nextIdx];
+
+    nextState = checkDeckRefill(nextState);
+    const updatedPenaltyCards = [...penaltyPlayer.cards];
+    for (let i = 0; i < 4; i++) {
+      const drawn = nextState.deck.pop();
+      if (drawn) updatedPenaltyCards.push(drawn);
+    }
+
+    nextState.players = nextState.players.map((p, idx) => {
+      if (idx === nextIdx) {
+        return { ...p, cards: updatedPenaltyCards };
+      }
+      return p;
+    });
+
+    nextState.unoCalled[penaltyPlayer.id] = false;
+    nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length, 2);
+    nextState.lastAction.text += ` and forced ${penaltyPlayer.name} to draw 4 and skip!`;
+  } else {
+    nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+  }
+
+  return checkDeckRefill(nextState);
+}
+
+export function drawCard(state: GameState, playerId: string): GameState {
+  if (state.status !== 'playing') return state;
+
+  const activePlayer = state.players[state.currentTurn];
+  if (activePlayer.id !== playerId) return state;
+  if (state.hasDrawnThisTurn) return state;
+
+  let nextState = checkDeckRefill(state);
+  const drawn = nextState.deck.pop();
+  if (!drawn) return nextState;
+
+  const updatedPlayers = nextState.players.map((p, idx) => {
+    if (idx === nextState.currentTurn) {
+      return { ...p, cards: [...p.cards, drawn] };
+    }
+    return p;
+  });
+
+  nextState.players = updatedPlayers;
+  nextState.unoCalled[playerId] = false;
+
+  const topDiscard = nextState.discardPile[nextState.discardPile.length - 1];
+  const isPlayable = isValidPlay(drawn, topDiscard, nextState.chosenColor);
+
+  if (isPlayable) {
+    nextState.hasDrawnThisTurn = true;
+    nextState.lastAction = {
+      playerId,
+      text: `${activePlayer.name} drew a card (playable!)`,
+      timestamp: Date.now(),
+    };
+  } else {
+    nextState.hasDrawnThisTurn = false;
+    nextState.lastAction = {
+      playerId,
+      text: `${activePlayer.name} drew a card and passed`,
+      timestamp: Date.now(),
+    };
+    nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+  }
+
+  return checkDeckRefill(nextState);
+}
+
+export function passTurn(state: GameState, playerId: string): GameState {
+  if (state.status !== 'playing') return state;
+
+  const activePlayer = state.players[state.currentTurn];
+  if (activePlayer.id !== playerId) return state;
+  if (!state.hasDrawnThisTurn) return state;
+
+  return {
+    ...state,
+    hasDrawnThisTurn: false,
+    lastAction: {
+      playerId,
+      text: `${activePlayer.name} passed turn`,
+      timestamp: Date.now(),
+    },
+    currentTurn: getNextPlayerIndex(state.currentTurn, state.direction, state.players.length),
+  };
+}
+
+export function callUno(state: GameState, playerId: string): GameState {
+  if (state.status !== 'playing') return state;
+
+  const player = state.players.find((p) => p.id === playerId);
+  if (player && player.cards.length === 1) {
+    return {
+      ...state,
+      unoCalled: { ...state.unoCalled, [playerId]: true },
+      unoPenaltyPending: null,
+      lastAction: {
+        playerId,
+        text: `📣 ${player.name} called UNO!`,
+        timestamp: Date.now(),
+      }
+    };
+  }
+  return state;
+}
+
+export function catchUno(state: GameState, playerId: string, targetPlayerId: string): GameState {
+  if (state.status !== 'playing') return state;
+
+  const caller = state.players.find((p) => p.id === playerId);
+  const target = state.players.find((p) => p.id === targetPlayerId);
+
+  if (state.unoPenaltyPending === targetPlayerId && target && target.cards.length === 1) {
+    let nextState = checkDeckRefill(state);
+    const updatedCards = [...target.cards];
+    for (let i = 0; i < 2; i++) {
+      const drawn = nextState.deck.pop();
+      if (drawn) updatedCards.push(drawn);
+    }
+
+    nextState.players = nextState.players.map((p) => {
+      if (p.id === targetPlayerId) {
+        return { ...p, cards: updatedCards };
+      }
+      return p;
+    });
+
+    nextState.unoCalled = { ...nextState.unoCalled, [targetPlayerId]: false };
+    nextState.unoPenaltyPending = null;
+    nextState.lastAction = {
+      playerId,
+      text: `🚨 ${caller?.name || 'Someone'} caught ${target.name} forgetting UNO! +2 Penalty Cards!`,
+      timestamp: Date.now(),
+    };
+
+    return checkDeckRefill(nextState);
+  }
+  return state;
+}
+
+export function leaveRoom(state: GameState, playerId: string): GameState | null {
+  const playerIndex = state.players.findIndex((p) => p.id === playerId);
+  if (playerIndex === -1) return state;
+
+  const player = state.players[playerIndex];
+
+  if (state.status === 'playing') {
+    const updatedPlayers = state.players.map((p, idx) => {
+      if (idx === playerIndex) {
+        return {
+          ...p,
+          isBot: true,
+          name: `${p.name} (Bot)`,
+        };
+      }
+      return p;
+    });
+
+    return {
+      ...state,
+      players: updatedPlayers,
+      lastAction: {
+        playerId: 'system',
+        text: `🤖 ${player.name} disconnected. Replaced with computer bot.`,
+        timestamp: Date.now(),
+      }
+    };
+  } else {
+    const updatedPlayers = state.players.filter((p) => p.id !== playerId);
+    if (updatedPlayers.length === 0 || !updatedPlayers.some((p) => !p.isBot)) {
+      return null;
+    }
+
+    return {
+      ...state,
+      players: updatedPlayers,
+      lastAction: {
+        playerId: 'system',
+        text: `${player.name} left the room.`,
+        timestamp: Date.now(),
+      }
+    };
+  }
+}
+
+export function executeBotTurn(state: GameState): GameState {
+  if (state.status !== 'playing') return state;
+
+  const bot = state.players[state.currentTurn];
+  if (!bot || !bot.isBot) return state;
+
+  const topCard = state.discardPile[state.discardPile.length - 1];
+  const botPlay = getBestBotPlay(bot, topCard, state.chosenColor);
+
+  let nextState = { ...state };
+
+  if (botPlay) {
+    const { card, chosenColor } = botPlay;
+    nextState = playCard(nextState, bot.id, card.id, chosenColor);
+    
+    if (bot.cards.length === 2 && nextState.unoPenaltyPending === bot.id) {
+      const callsUno = Math.random() < 0.92;
+      if (callsUno) {
+        nextState.unoCalled = { ...nextState.unoCalled, [bot.id]: true };
+        nextState.unoPenaltyPending = null;
+        nextState.lastAction = {
+          playerId: bot.id,
+          text: `📣 ${bot.name} called UNO!`,
+          timestamp: Date.now(),
+        };
+      }
+    }
+  } else {
+    nextState = checkDeckRefill(nextState);
+    const drawnCard = nextState.deck.pop();
+    if (drawnCard) {
+      const updatedPlayers = nextState.players.map((p) => {
+        if (p.id === bot.id) {
+          return { ...p, cards: [...p.cards, drawnCard] };
+        }
+        return p;
+      });
+      nextState.players = updatedPlayers;
+      nextState.unoCalled = { ...nextState.unoCalled, [bot.id]: false };
+
+      const isPlayable = isValidPlay(drawnCard, topCard, nextState.chosenColor);
+      if (isPlayable) {
+        let botChosenColor: CardColor | undefined;
+        if (drawnCard.color === 'wild') {
+          const counts = bot.cards.reduce((acc, c) => {
+            if (c.color !== 'wild') acc[c.color] = (acc[c.color] || 0) + 1;
+            return acc;
+          }, {} as { [key in CardColor]?: number });
+          botChosenColor = (['red', 'yellow', 'green', 'blue'] as CardColor[]).reduce((a, b) => (counts[a] || 0) > (counts[b] || 0) ? a : b);
+        }
+        nextState = playCard(nextState, bot.id, drawnCard.id, botChosenColor);
+
+        let actionText = `drew & played a ${drawnCard.color.toUpperCase()} ${drawnCard.value.toUpperCase()}`;
+        if (drawnCard.color === 'wild') {
+          actionText = `drew & played WILD (chosen color: ${botChosenColor?.toUpperCase()})`;
+        }
+        nextState.lastAction = {
+          playerId: bot.id,
+          text: `${bot.name} ${actionText}`,
+          timestamp: Date.now(),
+        };
+
+        if (bot.cards.length === 1 && nextState.unoPenaltyPending === bot.id) {
+          const callsUno = Math.random() < 0.92;
+          if (callsUno) {
+            nextState.unoCalled = { ...nextState.unoCalled, [bot.id]: true };
+            nextState.unoPenaltyPending = null;
+            nextState.lastAction = {
+              playerId: bot.id,
+              text: `📣 ${bot.name} called UNO!`,
+              timestamp: Date.now(),
+            };
+          }
+        }
+      } else {
+        nextState.lastAction = {
+          playerId: bot.id,
+          text: `${bot.name} drew a card and passed`,
+          timestamp: Date.now(),
+        };
+        nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+      }
+    }
+  }
+
+  nextState.hasDrawnThisTurn = false;
+  return checkDeckRefill(nextState);
+}
+

@@ -1,133 +1,278 @@
 import { useEffect, useState, useRef } from 'react';
-import { ClientGameState, CardColor } from './types';
+import { ClientGameState, CardColor, GameState } from './types';
 import Lobby from './components/Lobby';
 import GameBoard from './components/GameBoard';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertCircle, Wifi, WifiOff, RefreshCw } from 'lucide-react';
+import { doc, onSnapshot, runTransaction } from 'firebase/firestore';
+import { db } from './firebase';
+import {
+  getCensoredState,
+  joinRoom,
+  readyPlayer,
+  startGame,
+  playCard,
+  drawCard,
+  passTurn,
+  callUno,
+  catchUno,
+  leaveRoom,
+  executeBotTurn,
+} from './gameLogic';
+
+const AVATARS = [
+  '🦊', '🦁', '🐸', '🐨', '🐼', '🐵', '🐱', '🐶', '🐯', '🐰',
+  '🐧', '🐦', '🦉', '🦄', '🐝', '🐞', '🐙', '🦖', '🐬', '🐳'
+];
 
 export default function App() {
   const [playerId, setPlayerId] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<ClientGameState | null>(null);
-  const [isConnected, setIsConnected] = useState(false);
+  const [rawGameState, setRawGameState] = useState<GameState | null>(null);
+  const [isConnected, setIsConnected] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [reconnecting, setReconnecting] = useState(false);
 
-  const socketRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
 
-  const connectWebSocket = () => {
-    // Determine the WS protocol based on window location
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}`;
-
-    const ws = new WebSocket(wsUrl);
-    socketRef.current = ws;
-
-    ws.onopen = () => {
-      setIsConnected(true);
-      setErrorMsg(null);
-      setReconnecting(false);
-      console.log('Connected to UNO Server.');
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const message = JSON.parse(event.data);
-
-        switch (message.type) {
-          case 'welcome':
-            setPlayerId(message.playerId);
-            break;
-          case 'state_update':
-            setRoomState(message.state);
-            break;
-          case 'error':
-            setErrorMsg(message.message);
-            // Clear error after 5 seconds
-            setTimeout(() => {
-              setErrorMsg(null);
-            }, 5000);
-            break;
-        }
-      } catch (e) {
-        console.error('Error parsing WS message:', e);
-      }
-    };
-
-    ws.onclose = () => {
-      setIsConnected(false);
-      // Attempt auto-reconnect if not explicitly closed
-      if (!reconnecting) {
-        setReconnecting(true);
-        reconnectTimeoutRef.current = setTimeout(() => {
-          connectWebSocket();
-        }, 3000);
-      }
-    };
-
-    ws.onerror = (err) => {
-      console.error('WebSocket Error:', err);
-    };
-  };
-
+  // Initialize unique stable player ID from localStorage
   useEffect(() => {
-    connectWebSocket();
+    let savedId = localStorage.getItem('uno_player_id');
+    if (!savedId) {
+      savedId = `player_${Math.random().toString(36).substring(2, 11)}`;
+      localStorage.setItem('uno_player_id', savedId);
+    }
+    setPlayerId(savedId);
 
     return () => {
-      if (socketRef.current) {
-        socketRef.current.close();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
       }
     };
   }, []);
 
-  const sendMessage = (msg: any) => {
-    if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      socketRef.current.send(JSON.stringify(msg));
-    } else {
-      setErrorMsg('Connection lost. Please wait to reconnect.');
+  // Generic transaction executor for multiplayer state changes
+  const runActionTransaction = async (actionFn: (state: GameState) => GameState | null) => {
+    if (!rawGameState) return;
+    const roomRef = doc(db, 'rooms', rawGameState.roomId);
+    try {
+      await runTransaction(db, async (transaction) => {
+        const roomDoc = await transaction.get(roomRef);
+        if (!roomDoc.exists()) return;
+        const currentState = roomDoc.data() as GameState;
+        const nextState = actionFn(currentState);
+        if (nextState === null) {
+          transaction.delete(roomRef);
+        } else {
+          transaction.set(roomRef, nextState);
+        }
+      });
+    } catch (err: any) {
+      console.error('Multiplayer action failed:', err);
+      setErrorMsg(err.message || 'Action failed.');
+      setTimeout(() => setErrorMsg(null), 5000);
     }
   };
 
-  const handleJoin = (roomId: string, name: string) => {
-    sendMessage({ type: 'join', roomId, name });
+  const handleJoin = async (targetRoomId: string, name: string) => {
+    if (!playerId) return;
+    setErrorMsg(null);
+    setIsConnected(false);
+
+    if (unsubscribeRef.current) {
+      unsubscribeRef.current();
+      unsubscribeRef.current = null;
+    }
+
+    const roomCode = targetRoomId.toUpperCase();
+    const roomRef = doc(db, 'rooms', roomCode);
+
+    try {
+      await runTransaction(db, async (transaction) => {
+        const roomDoc = await transaction.get(roomRef);
+
+        if (!roomDoc.exists()) {
+          // Create new room with the joining player as the first member
+          const avatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
+          const freshName = name ? name.trim() : `Player 1`;
+
+          const initialGameState: GameState = {
+            roomId: roomCode,
+            players: [
+              {
+                id: playerId,
+                name: freshName,
+                isBot: false,
+                cards: [],
+                isReady: false,
+                avatar,
+              }
+            ],
+            deck: [],
+            discardPile: [],
+            currentTurn: 0,
+            direction: 'clockwise',
+            status: 'lobby',
+            chosenColor: null,
+            hasDrawnThisTurn: false,
+            unoCalled: {},
+            unoPenaltyPending: null,
+            winnerId: null,
+            lastAction: {
+              playerId: playerId,
+              text: `${freshName} created the room!`,
+              timestamp: Date.now(),
+            },
+          };
+          transaction.set(roomRef, initialGameState);
+        } else {
+          const currentState = roomDoc.data() as GameState;
+
+          if (currentState.status === 'playing') {
+            const firstBotIndex = currentState.players.findIndex((p) => p.isBot);
+            if (firstBotIndex !== -1) {
+              const updatedPlayers = [...currentState.players];
+              const oldBot = updatedPlayers[firstBotIndex];
+              const freshName = name ? name.trim() : `Player ${currentState.players.filter(p => !p.isBot).length + 1}`;
+
+              const usedAvatars = currentState.players.map((p) => p.avatar);
+              const availableAvatars = AVATARS.filter((a) => !usedAvatars.includes(a));
+              const avatar = availableAvatars[Math.floor(Math.random() * availableAvatars.length)] || AVATARS[0];
+
+              updatedPlayers[firstBotIndex] = {
+                ...oldBot,
+                id: playerId,
+                name: freshName,
+                isBot: false,
+                avatar,
+              };
+
+              transaction.set(roomRef, {
+                ...currentState,
+                players: updatedPlayers,
+                lastAction: {
+                  playerId: playerId,
+                  text: `🎮 ${freshName} took over ${oldBot.name}'s seat!`,
+                  timestamp: Date.now(),
+                }
+              });
+            } else {
+              throw new Error('This room has already started and is full.');
+            }
+          } else {
+            if (currentState.players.length >= 5) {
+              throw new Error('Room is full (max 5 players).');
+            }
+
+            const freshName = name ? name.trim() : `Player ${currentState.players.length + 1}`;
+            const usedAvatars = currentState.players.map((p) => p.avatar);
+            const availableAvatars = AVATARS.filter((a) => !usedAvatars.includes(a));
+            const avatar = availableAvatars[Math.floor(Math.random() * availableAvatars.length)] || AVATARS[0];
+
+            const nextState = joinRoom(currentState, playerId, freshName, avatar);
+            transaction.set(roomRef, nextState);
+          }
+        }
+      });
+
+      // Register live realtime listener
+      const unsub = onSnapshot(roomRef, (snapshot) => {
+        if (snapshot.exists()) {
+          const fullState = snapshot.data() as GameState;
+          setRawGameState(fullState);
+          const censored = getCensoredState(fullState, playerId);
+          setRoomState(censored);
+          setIsConnected(true);
+        } else {
+          setRoomState(null);
+          setRawGameState(null);
+        }
+      }, (err) => {
+        console.error('Firestore listener error:', err);
+        setErrorMsg('Failed to sync state with server.');
+      });
+
+      unsubscribeRef.current = unsub;
+
+    } catch (err: any) {
+      console.error('Error joining room:', err);
+      setErrorMsg(err.message || 'Failed to join room.');
+      setTimeout(() => setErrorMsg(null), 5000);
+      setIsConnected(true);
+    }
   };
 
   const handleReady = () => {
-    sendMessage({ type: 'ready' });
+    runActionTransaction((state) => readyPlayer(state, playerId!));
   };
 
   const handleStartGame = () => {
-    sendMessage({ type: 'start_game' });
+    runActionTransaction((state) => startGame(state));
   };
 
   const handlePlayCard = (cardId: string, chosenColor?: CardColor) => {
-    sendMessage({ type: 'play_card', cardId, chosenColor });
+    runActionTransaction((state) => playCard(state, playerId!, cardId, chosenColor));
   };
 
   const handleDrawCard = () => {
-    sendMessage({ type: 'draw_card' });
+    runActionTransaction((state) => drawCard(state, playerId!));
   };
 
   const handlePass = () => {
-    sendMessage({ type: 'pass' });
+    runActionTransaction((state) => passTurn(state, playerId!));
   };
 
   const handleCallUno = () => {
-    sendMessage({ type: 'call_uno' });
+    runActionTransaction((state) => callUno(state, playerId!));
   };
 
   const handleCatchUno = (targetPlayerId: string) => {
-    sendMessage({ type: 'catch_uno', targetPlayerId });
+    runActionTransaction((state) => catchUno(state, playerId!, targetPlayerId));
   };
 
   const handleLeave = () => {
-    sendMessage({ type: 'leave' });
+    if (unsubscribeRef.current) {
+      unsubscribeRef.current();
+      unsubscribeRef.current = null;
+    }
+    runActionTransaction((state) => leaveRoom(state, playerId!));
     setRoomState(null);
-    setErrorMsg(null);
+    setRawGameState(null);
   };
+
+  // Automated bot-turn loop: executed safely by the active human room host
+  useEffect(() => {
+    if (!roomState || roomState.status !== 'playing' || !rawGameState || !playerId) return;
+
+    const currentTurnPlayer = rawGameState.players[rawGameState.currentTurn];
+    if (!currentTurnPlayer || !currentTurnPlayer.isBot) return;
+
+    // Designate the first active human player in the roster to trigger the bot's turn
+    const firstHuman = rawGameState.players.find((p) => !p.isBot);
+    if (!firstHuman || firstHuman.id !== playerId) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        await runTransaction(db, async (transaction) => {
+          const roomRef = doc(db, 'rooms', rawGameState.roomId);
+          const roomDoc = await transaction.get(roomRef);
+          if (!roomDoc.exists()) return;
+
+          const currentState = roomDoc.data() as GameState;
+          if (currentState.status !== 'playing') return;
+
+          const activePlayer = currentState.players[currentState.currentTurn];
+          if (!activePlayer || !activePlayer.isBot) return;
+
+          const nextState = executeBotTurn(currentState);
+          transaction.set(roomRef, nextState);
+        });
+      } catch (err) {
+        console.error('Error executing bot turn:', err);
+      }
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [roomState, rawGameState, playerId]);
 
   return (
     <div className="relative min-h-screen bg-uno-radial selection:bg-purple-500 selection:text-white overflow-hidden flex flex-col justify-between">
@@ -140,17 +285,8 @@ export default function App() {
             exit={{ opacity: 0, y: -20 }}
             className="fixed top-0 left-0 right-0 z-50 bg-red-600 text-white font-bold text-center py-2 text-xs flex items-center justify-center gap-2 shadow"
           >
-            {reconnecting ? (
-              <>
-                <RefreshCw size={14} className="animate-spin" />
-                Connection lost! Attempting automatic reconnection...
-              </>
-            ) : (
-              <>
-                <WifiOff size={14} />
-                Disconnected from UNO game server.
-              </>
-            )}
+            <RefreshCw size={14} className="animate-spin" />
+            Connecting to real-time sync database...
           </motion.div>
         )}
       </AnimatePresence>
@@ -217,7 +353,7 @@ export default function App() {
 
       {/* Footer Branding */}
       <footer className="text-center py-4 text-[10px] text-slate-600 font-mono tracking-widest border-t border-slate-900/40">
-        POWERED BY WEBSOCKETS & REACT
+        POWERED BY FIREBASE & VERCEL
       </footer>
     </div>
   );

@@ -1,0 +1,22 @@
+{
+  "entities": {
+    "rooms": {
+      "fields": {
+        "roomId": { "type": "string" },
+        "players": { "type": "array" },
+        "deck": { "type": "array" },
+        "discardPile": { "type": "array" },
+        "currentTurn": { "type": "number" },
+        "direction": { "type": "string" },
+        "status": { "type": "string" },
+        "chosenColor": { "type": "string" },
+        "hasDrawnThisTurn": { "type": "boolean" },
+        "unoCalled": { "type": "map" },
+        "unoPenaltyPending": { "type": "string" },
+        "winnerId": { "type": "string" },
+        "lastAction": { "type": "map" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    }
+  }
+}
