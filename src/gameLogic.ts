@@ -108,6 +108,8 @@ export function getCensoredState(state: GameState, targetPlayerId: string): Clie
     lastAction: state.lastAction,
     deckCount: state.deck.length,
     discardPileCount: state.discardPile.length,
+    messages: state.messages || [],
+    turnStartedAt: state.turnStartedAt || Date.now(),
   };
 }
 
@@ -303,6 +305,7 @@ export function startGame(state: GameState): GameState {
     winnerId: null,
     unoCalled: {},
     unoPenaltyPending: null,
+    turnStartedAt: Date.now(),
     lastAction: {
       playerId: 'system',
       text: `🔥 The battle starts! Top card: ${topCard.color.toUpperCase()} ${topCard.value.toUpperCase()}`,
@@ -429,6 +432,7 @@ export function playCard(state: GameState, playerId: string, cardId: string, cho
     nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
   }
 
+  nextState.turnStartedAt = Date.now();
   return checkDeckRefill(nextState);
 }
 
@@ -471,6 +475,7 @@ export function drawCard(state: GameState, playerId: string): GameState {
       timestamp: Date.now(),
     };
     nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+    nextState.turnStartedAt = Date.now();
   }
 
   return checkDeckRefill(nextState);
@@ -492,7 +497,34 @@ export function passTurn(state: GameState, playerId: string): GameState {
       timestamp: Date.now(),
     },
     currentTurn: getNextPlayerIndex(state.currentTurn, state.direction, state.players.length),
+    turnStartedAt: Date.now(),
   };
+}
+
+export function forceTimeoutAction(state: GameState, playerId: string): GameState {
+  if (state.status !== 'playing') return state;
+  const activePlayer = state.players[state.currentTurn];
+  if (activePlayer.id !== playerId) return state;
+
+  let nextState = { ...state };
+  if (!nextState.hasDrawnThisTurn) {
+    nextState = drawCard(nextState, playerId);
+  }
+  
+  const newActivePlayer = nextState.players[nextState.currentTurn];
+  if (newActivePlayer && newActivePlayer.id === playerId) {
+    nextState.hasDrawnThisTurn = true;
+    nextState = passTurn(nextState, playerId);
+  }
+
+  nextState.lastAction = {
+    playerId: 'system',
+    text: `⏰ ${activePlayer.name}'s turn timed out! Drawn & passed.`,
+    timestamp: Date.now(),
+  };
+
+  nextState.turnStartedAt = Date.now();
+  return nextState;
 }
 
 export function callUno(state: GameState, playerId: string): GameState {
@@ -608,6 +640,11 @@ export function executeBotTurn(state: GameState): GameState {
     const { card, chosenColor } = botPlay;
     nextState = playCard(nextState, bot.id, card.id, chosenColor);
     
+    // Add funny bot comments for special action cards
+    if (['skip', 'reverse', 'draw2', 'draw4'].includes(card.value) && Math.random() < 0.45) {
+      nextState = sendChatMessage(nextState, bot.name, getRandomQuote(card.value));
+    }
+
     if (bot.cards.length === 2 && nextState.unoPenaltyPending === bot.id) {
       const callsUno = Math.random() < 0.92;
       if (callsUno) {
@@ -618,6 +655,9 @@ export function executeBotTurn(state: GameState): GameState {
           text: `📣 ${bot.name} called UNO!`,
           timestamp: Date.now(),
         };
+        if (Math.random() < 0.75) {
+          nextState = sendChatMessage(nextState, bot.name, getRandomQuote('uno'));
+        }
       }
     }
   } else {
@@ -665,6 +705,9 @@ export function executeBotTurn(state: GameState): GameState {
               text: `📣 ${bot.name} called UNO!`,
               timestamp: Date.now(),
             };
+            if (Math.random() < 0.75) {
+              nextState = sendChatMessage(nextState, bot.name, getRandomQuote('uno'));
+            }
           }
         }
       } else {
@@ -674,11 +717,73 @@ export function executeBotTurn(state: GameState): GameState {
           timestamp: Date.now(),
         };
         nextState.currentTurn = getNextPlayerIndex(nextState.currentTurn, nextState.direction, nextState.players.length);
+        if (Math.random() < 0.4) {
+          nextState = sendChatMessage(nextState, bot.name, getRandomQuote('draw'));
+        }
       }
     }
   }
 
   nextState.hasDrawnThisTurn = false;
   return checkDeckRefill(nextState);
+}
+
+const BOT_QUOTES: { [key: string]: string[] } = {
+  skip: [
+    "Skipping your turn! 🛑",
+    "Hold on a second! 🤭",
+    "No playing for you! 🚫",
+    "Better luck next round! 👋"
+  ],
+  reverse: [
+    "Reverse! 🔄",
+    "Let's change direction! ⏪",
+    "Going back now! 🔁",
+    "Time to switch paths! ↩️"
+  ],
+  draw2: [
+    "Here's 2 cards for you! 🃏",
+    "Enjoy the +2! 😈",
+    "Double trouble! ⚡",
+    "Get ready to draw 2! 🎁"
+  ],
+  draw4: [
+    "Take 4! Ultimate Wild power! 💥",
+    "Mwahaha! Feel the +4! 😈🔥",
+    "Sorry not sorry! +4 cards! 😎",
+    "Let's spice things up with a +4! 🌶️"
+  ],
+  draw: [
+    "No matching cards, I had to draw... 😢",
+    "Bummer, time to draw. 🙄",
+    "Gotta draw a card. 🃏",
+    "Hoping for a good draw! 🤞"
+  ],
+  uno: [
+    "Only one card left! UNO! 👑",
+    "Almost there, calling UNO! 🚀",
+    "Watch out, UNO! 🃏✨",
+    "Victory is near! UNO! 🎉"
+  ]
+};
+
+function getRandomQuote(key: string): string {
+  const list = BOT_QUOTES[key];
+  if (!list) return "";
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+export function sendChatMessage(state: GameState, senderName: string, text: string): GameState {
+  const currentMessages = state.messages || [];
+  const newMessage = {
+    id: `msg_${Math.random().toString(36).substring(2, 11)}`,
+    senderName,
+    text,
+    timestamp: Date.now(),
+  };
+  return {
+    ...state,
+    messages: [...currentMessages, newMessage].slice(-25),
+  };
 }
 

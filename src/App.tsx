@@ -5,7 +5,7 @@ import GameBoard from './components/GameBoard';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertCircle, Wifi, WifiOff, RefreshCw } from 'lucide-react';
 import { doc, onSnapshot, runTransaction } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   getCensoredState,
   joinRoom,
@@ -18,6 +18,8 @@ import {
   catchUno,
   leaveRoom,
   executeBotTurn,
+  sendChatMessage,
+  forceTimeoutAction,
 } from './gameLogic';
 
 const AVATARS = [
@@ -68,8 +70,12 @@ export default function App() {
       });
     } catch (err: any) {
       console.error('Multiplayer action failed:', err);
-      setErrorMsg(err.message || 'Action failed.');
-      setTimeout(() => setErrorMsg(null), 5000);
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `rooms/${rawGameState.roomId}`);
+      } catch (formattedError: any) {
+        setErrorMsg('Action failed. Please try again.');
+        setTimeout(() => setErrorMsg(null), 5000);
+      }
     }
   };
 
@@ -188,15 +194,23 @@ export default function App() {
         }
       }, (err) => {
         console.error('Firestore listener error:', err);
-        setErrorMsg('Failed to sync state with server.');
+        try {
+          handleFirestoreError(err, OperationType.GET, `rooms/${roomCode}`);
+        } catch (formattedError) {
+          setErrorMsg('Failed to sync state with server.');
+        }
       });
 
       unsubscribeRef.current = unsub;
 
     } catch (err: any) {
       console.error('Error joining room:', err);
-      setErrorMsg(err.message || 'Failed to join room.');
-      setTimeout(() => setErrorMsg(null), 5000);
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `rooms/${roomCode}`);
+      } catch (formattedError) {
+        setErrorMsg(err.message || 'Failed to join room.');
+        setTimeout(() => setErrorMsg(null), 5000);
+      }
       setIsConnected(true);
     }
   };
@@ -239,6 +253,12 @@ export default function App() {
     setRawGameState(null);
   };
 
+  const handleSendMessage = (text: string) => {
+    if (!playerId || !roomState) return;
+    const selfPlayer = roomState.players.find((p) => p.id === playerId);
+    runActionTransaction((state) => sendChatMessage(state, selfPlayer?.name || 'Player', text));
+  };
+
   // Automated bot-turn loop: executed safely by the active human room host
   useEffect(() => {
     if (!roomState || roomState.status !== 'playing' || !rawGameState || !playerId) return;
@@ -268,10 +288,56 @@ export default function App() {
         });
       } catch (err) {
         console.error('Error executing bot turn:', err);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `rooms/${rawGameState.roomId}`);
+        } catch (formattedError) {
+          // Silent catch for background bots
+        }
       }
     }, 1500);
 
     return () => clearTimeout(timer);
+  }, [roomState, rawGameState, playerId]);
+
+  // Automated turn-timeout check loop: monitored by the active host
+  useEffect(() => {
+    if (!roomState || roomState.status !== 'playing' || !rawGameState || !playerId) return;
+
+    const currentTurnPlayer = rawGameState.players[rawGameState.currentTurn];
+    if (!currentTurnPlayer || currentTurnPlayer.isBot) return; // Bots play automatically via execution loop
+
+    // Only host triggers the timeout action (first human player)
+    const firstHuman = rawGameState.players.find((p) => !p.isBot);
+    if (!firstHuman || firstHuman.id !== playerId) return;
+
+    const turnStart = rawGameState.turnStartedAt || Date.now();
+    const checkTimeout = async () => {
+      const elapsed = Date.now() - turnStart;
+      if (elapsed >= 60000) { // 60 seconds
+        try {
+          await runTransaction(db, async (transaction) => {
+            const roomRef = doc(db, 'rooms', rawGameState.roomId);
+            const roomDoc = await transaction.get(roomRef);
+            if (!roomDoc.exists()) return;
+
+            const currentState = roomDoc.data() as GameState;
+            if (currentState.status !== 'playing') return;
+
+            // Make sure turn is still the same human player
+            const activePlayer = currentState.players[currentState.currentTurn];
+            if (!activePlayer || activePlayer.id !== currentTurnPlayer.id) return;
+
+            const nextState = forceTimeoutAction(currentState, activePlayer.id);
+            transaction.set(roomRef, nextState);
+          });
+        } catch (err) {
+          console.error('Error enforcing turn timeout:', err);
+        }
+      }
+    };
+
+    const intervalId = setInterval(checkTimeout, 1000);
+    return () => clearInterval(intervalId);
   }, [roomState, rawGameState, playerId]);
 
   return (
@@ -345,6 +411,7 @@ export default function App() {
                 onCallUno={handleCallUno}
                 onCatchUno={handleCatchUno}
                 onLeave={handleLeave}
+                onSendMessage={handleSendMessage}
               />
             </motion.div>
           )}

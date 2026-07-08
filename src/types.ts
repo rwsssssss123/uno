@@ -41,6 +41,8 @@ export interface GameState {
   unoPenaltyPending: string | null; // Player who has 1 card but hasn't called UNO
   winnerId: string | null;
   lastAction: { playerId: string; text: string; timestamp: number } | null;
+  messages?: { id: string; senderName: string; text: string; timestamp: number }[];
+  turnStartedAt?: number; // Timestamp when current turn started
 }
 
 export interface ClientGameState {
@@ -58,6 +60,8 @@ export interface ClientGameState {
   lastAction: { playerId: string; text: string; timestamp: number } | null;
   deckCount: number;
   discardPileCount: number;
+  messages?: { id: string; senderName: string; text: string; timestamp: number }[];
+  turnStartedAt?: number; // Timestamp when current turn started
 }
 
 export type GameEvent =

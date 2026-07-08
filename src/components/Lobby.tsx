@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { ClientGameState } from '../types';
 import { motion } from 'motion/react';
-import { Play, Check, X, ShieldAlert, ArrowRight, RefreshCw, UserCheck } from 'lucide-react';
+import { Play, Check, X, ShieldAlert, ArrowRight, RefreshCw, UserCheck, Copy } from 'lucide-react';
 
 interface LobbyProps {
   roomState: ClientGameState | null;
@@ -14,6 +14,14 @@ interface LobbyProps {
 export default function Lobby({ roomState, selfId, onJoin, onReady, onStartGame }: LobbyProps) {
   const [name, setName] = useState('');
   const [roomId, setRoomId] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyCode = () => {
+    if (!roomState) return;
+    navigator.clipboard.writeText(roomState.roomId);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   // Auto generate a random short room code
   const handleRandomRoom = () => {
@@ -128,11 +136,20 @@ export default function Lobby({ roomState, selfId, onJoin, onReady, onStartGame 
             <span className="text-slate-500 font-bold text-xs uppercase tracking-widest">
               Game Room Lobby
             </span>
-            <h2 className="text-3xl font-extrabold font-display tracking-tight text-white flex items-center gap-2">
+            <h2 className="text-3xl font-extrabold font-display tracking-tight text-white flex items-center gap-2 flex-wrap">
               Room:{' '}
               <span className="text-emerald-400 font-mono select-all font-semibold tracking-wider">
                 {roomState.roomId}
               </span>
+              <button
+                type="button"
+                onClick={handleCopyCode}
+                className="bg-slate-950 hover:bg-slate-800 text-slate-400 hover:text-white p-2 rounded-xl text-xs border border-slate-850 flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer ml-1"
+                title="Copy Room Code to clipboard"
+              >
+                {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                <span className="text-[10px] font-bold">{copied ? 'Copied!' : 'Copy'}</span>
+              </button>
             </h2>
           </div>
           <div className="bg-slate-950 px-4 py-2 rounded-2xl border border-slate-800 text-center font-mono text-xs">
