@@ -1,0 +1,6 @@
+{
+  "name": "Multiplayer 2D UNO",
+  "description": "A beautiful real-time 2D multiplayer UNO-style card game supporting up to 5 players with human and bot integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
